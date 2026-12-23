@@ -40,6 +40,30 @@ const HISTORY_WINDOW: Duration = Duration::from_secs(30 * 60);
 const TREND_MIN_SPAN: Duration = Duration::from_secs(30);
 const TREND_BUCKETS: usize = 48;
 
+/// Charging fill pulse: one smooth brightness breath per cycle, ticked at
+/// 25 fps only while a battery indicator is visible.
+const PULSE_TICK_MS: u64 = 40;
+const PULSE_PERIOD: Duration = Duration::from_millis(1_700);
+/// Peak blend of the fill toward white at the top of a pulse.
+const PULSE_STRENGTH: f32 = 0.30;
+
+/// Fixed two-tone charging bolt: near-white core plus a translucent black edge.
+/// One of the two always contrasts: core against the dark-theme track and the
+/// dark light-theme fills, edge against the bright dark-theme fills and the
+/// light-theme track.
+const BOLT_CORE_COLOR: Color = Color {
+    r: 0.949,
+    g: 0.961,
+    b: 0.953,
+    a: 1.0,
+};
+const BOLT_EDGE_COLOR: Color = Color {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.65,
+};
+
 /// A bounded ring of battery-power samples. The popup renders this, never a
 /// fabricated waveform: empty buckets stay empty and the card shows a
 /// collecting message until there is real data.
@@ -164,6 +188,9 @@ pub struct PowerMonitor {
     display_modes: segmented_button::SingleSelectModel,
     batteries: Vec<battery::BatteryInfo>,
     history: PowerHistory,
+    /// Fill brightness pulse in `0.0..=1.0`; stays 0 unless charging.
+    pulse: f32,
+    pulse_started: Option<Instant>,
 }
 
 impl Default for PowerMonitor {
@@ -190,6 +217,8 @@ impl Default for PowerMonitor {
             display_modes: segmented_button::SingleSelectModel::default(),
             batteries: Vec::new(),
             history: PowerHistory::default(),
+            pulse: 0.0,
+            pulse_started: None,
         }
     }
 }
@@ -200,6 +229,7 @@ pub enum Message {
     PopupClosed(Id),
     Update(battery::BatteryData),
     NoBattery,
+    PulseTick,
     DisplayModeSelected(segmented_button::Entity),
     PanelIconToggled(bool),
     ConfigUpdated(PowerMonitorConfig),
@@ -438,6 +468,7 @@ impl PowerMonitor {
         let battery_icon = canvas::Canvas::<BatteryIcon, Message, Theme>::new(BatteryIcon {
             percentage: (self.percentage / 100.0) as f32,
             charging: self.status == "Charging",
+            pulse: self.pulse,
         })
         .width(Length::Fixed(48.0))
         .height(Length::Fixed(32.0));
@@ -484,6 +515,7 @@ impl PowerMonitor {
                     .align_y(cosmic::iced::core::Alignment::Center),
                     canvas::Canvas::<BatteryBar, Message, Theme>::new(BatteryBar {
                         percentage: (self.percentage / 100.0) as f32,
+                        pulse: self.pulse,
                     })
                     .width(Length::Fill)
                     .height(Length::Fixed(4.0)),
@@ -528,6 +560,11 @@ impl PowerMonitor {
                             .align_y(cosmic::iced::core::Alignment::Center),
                             canvas::Canvas::<MiniBar, Message, Theme>::new(MiniBar {
                                 percentage: (b.percentage / 100.0) as f32,
+                                pulse: if b.status == "Charging" {
+                                    self.pulse
+                                } else {
+                                    0.0
+                                },
                             })
                             .width(Length::Fill)
                             .height(Length::Fixed(5.0)),
@@ -679,6 +716,17 @@ impl PowerMonitor {
         POLL_MS.store(self.poll_interval_ms(), Ordering::Relaxed);
     }
 
+    fn charging_below_full(&self) -> bool {
+        !self.no_battery && self.status == "Charging" && self.percentage < 100.0
+    }
+
+    /// True whenever a pulsing fill is actually drawn: the popup is open or
+    /// the panel icon is visible.
+    fn battery_pulse_visible(&self) -> bool {
+        self.popup.is_some()
+            || (self.core.applet.is_horizontal() && self.config.show_panel_icon)
+    }
+
     /// Point the segmented control at whatever the config currently says.
     fn sync_display_modes(&mut self) {
         let active = self
@@ -745,14 +793,22 @@ fn battery_fill_color(theme: &Theme, pct: f32) -> Color {
     }
 }
 
-fn battery_on_color(theme: &Theme, pct: f32) -> Color {
-    if pct > 0.20 {
-        theme.cosmic().on_success_color().into()
-    } else if pct > 0.10 {
-        theme.cosmic().on_warning_color().into()
-    } else {
-        theme.cosmic().on_destructive_color().into()
-    }
+/// One smooth 0→1→0 breath over [`PULSE_PERIOD`], starting at base brightness.
+fn pulse_wave(elapsed: Duration) -> f32 {
+    let phase = elapsed.as_secs_f32() * std::f32::consts::TAU / PULSE_PERIOD.as_secs_f32();
+    0.5 - 0.5 * phase.cos()
+}
+
+/// Blend `color` toward white by up to [`PULSE_STRENGTH`]; `pulse` of 0 returns
+/// the base color untouched.
+fn pulse_fill(color: Color, pulse: f32) -> Color {
+    let t = pulse.clamp(0.0, 1.0) * PULSE_STRENGTH;
+    Color::from_rgba(
+        color.r + (1.0 - color.r) * t,
+        color.g + (1.0 - color.g) * t,
+        color.b + (1.0 - color.b) * t,
+        color.a,
+    )
 }
 
 fn battery_track_color(theme: &Theme) -> Color {
@@ -767,6 +823,7 @@ fn battery_outline_color(theme: &Theme) -> Color {
 
 struct BatteryBar {
     percentage: f32,
+    pulse: f32,
 }
 
 impl canvas::Program<Message, cosmic::Theme> for BatteryBar {
@@ -805,7 +862,10 @@ impl canvas::Program<Message, cosmic::Theme> for BatteryBar {
                     cosmic::iced::border::Radius::from(radius.min(fill_width / 2.0)),
                 )
             });
-            frame.fill(&fill, battery_fill_color(theme, percentage));
+            frame.fill(
+                &fill,
+                pulse_fill(battery_fill_color(theme, percentage), self.pulse),
+            );
         }
 
         vec![frame.into_geometry()]
@@ -815,6 +875,7 @@ impl canvas::Program<Message, cosmic::Theme> for BatteryBar {
 struct BatteryIcon {
     percentage: f32,
     charging: bool,
+    pulse: f32,
 }
 
 impl canvas::Program<Message, cosmic::Theme> for BatteryIcon {
@@ -860,7 +921,7 @@ impl canvas::Program<Message, cosmic::Theme> for BatteryIcon {
                     cosmic::iced::border::Radius::from(2.0_f32.min(fill_width / 2.0)),
                 )
             });
-            frame.fill(&fill_path, fill_color);
+            frame.fill(&fill_path, pulse_fill(fill_color, self.pulse));
         }
         frame.stroke(
             &body_path,
@@ -887,20 +948,19 @@ impl canvas::Program<Message, cosmic::Theme> for BatteryIcon {
                 b.line_to(cosmic::iced::Point::new(20.5, 13.6));
                 b.close();
             });
-            let bolt_color = battery_on_color(theme, self.percentage.clamp(0.0, 1.0));
             frame.stroke(
                 &bolt,
                 canvas::Stroke::default()
-                    .with_width(4.0)
-                    .with_color(fill_color)
+                    .with_width(4.4)
+                    .with_color(BOLT_EDGE_COLOR)
                     .with_line_join(canvas::LineJoin::Round),
             );
-            frame.fill(&bolt, bolt_color);
+            frame.fill(&bolt, BOLT_CORE_COLOR);
             frame.stroke(
                 &bolt,
                 canvas::Stroke::default()
-                    .with_width(2.0)
-                    .with_color(bolt_color)
+                    .with_width(1.5)
+                    .with_color(BOLT_CORE_COLOR)
                     .with_line_join(canvas::LineJoin::Round),
             );
         }
@@ -911,6 +971,7 @@ impl canvas::Program<Message, cosmic::Theme> for BatteryIcon {
 
 struct MiniBar {
     percentage: f32,
+    pulse: f32,
 }
 
 impl canvas::Program<Message, cosmic::Theme> for MiniBar {
@@ -948,7 +1009,10 @@ impl canvas::Program<Message, cosmic::Theme> for MiniBar {
                     cosmic::iced::border::Radius::from(radius.min(fill_width / 2.0)),
                 )
             });
-            frame.fill(&fill, battery_fill_color(theme, percentage));
+            frame.fill(
+                &fill,
+                pulse_fill(battery_fill_color(theme, percentage), self.pulse),
+            );
         }
 
         vec![frame.into_geometry()]
@@ -1043,6 +1107,7 @@ impl canvas::Program<Message, cosmic::Theme> for TrendChart {
 struct PanelBatteryIcon {
     percentage: f32,
     charging: bool,
+    pulse: f32,
 }
 
 impl canvas::Program<Message, cosmic::Theme> for PanelBatteryIcon {
@@ -1084,7 +1149,7 @@ impl canvas::Program<Message, cosmic::Theme> for PanelBatteryIcon {
                     cosmic::iced::border::Radius::from(1.0_f32.min(fill_width / 2.0)),
                 )
             });
-            frame.fill(&fill, fill_color);
+            frame.fill(&fill, pulse_fill(fill_color, self.pulse));
         }
         frame.stroke(
             &body_path,
@@ -1113,11 +1178,18 @@ impl canvas::Program<Message, cosmic::Theme> for PanelBatteryIcon {
             frame.stroke(
                 &bolt,
                 canvas::Stroke::default()
-                    .with_width(1.6)
-                    .with_color(fill_color)
+                    .with_width(2.4)
+                    .with_color(BOLT_EDGE_COLOR)
                     .with_line_join(canvas::LineJoin::Round),
             );
-            frame.fill(&bolt, battery_on_color(theme, percentage));
+            frame.fill(&bolt, BOLT_CORE_COLOR);
+            frame.stroke(
+                &bolt,
+                canvas::Stroke::default()
+                    .with_width(0.8)
+                    .with_color(BOLT_CORE_COLOR)
+                    .with_line_join(canvas::LineJoin::Round),
+            );
         }
 
         vec![frame.into_geometry()]
@@ -1234,6 +1306,14 @@ impl cosmic::Application for PowerMonitor {
                 self.no_battery = false;
                 self.history.push(now, data.energy_rate);
                 self.batteries = data.batteries;
+                if self.charging_below_full() {
+                    if self.pulse_started.is_none() {
+                        self.pulse_started = Some(now);
+                    }
+                } else {
+                    self.pulse = 0.0;
+                    self.pulse_started = None;
+                }
             }
             Message::NoBattery => {
                 if !self.no_battery {
@@ -1243,6 +1323,8 @@ impl cosmic::Application for PowerMonitor {
                 self.watts = 0.0;
                 self.percentage = 0.0;
                 self.status = String::new();
+                self.pulse = 0.0;
+                self.pulse_started = None;
                 self.energy_full_design = None;
                 self.cycle_count = None;
                 self.temperature = None;
@@ -1274,6 +1356,16 @@ impl cosmic::Application for PowerMonitor {
                     self.config.show_panel_icon = enabled;
                 }
             }
+            Message::PulseTick => {
+                if self.charging_below_full() {
+                    let now = Instant::now();
+                    let started = *self.pulse_started.get_or_insert(now);
+                    self.pulse = pulse_wave(now.saturating_duration_since(started));
+                } else {
+                    self.pulse = 0.0;
+                    self.pulse_started = None;
+                }
+            }
             Message::ConfigUpdated(config) => {
                 self.config = config;
                 self.sync_display_modes();
@@ -1294,6 +1386,7 @@ impl cosmic::Application for PowerMonitor {
             let glyph = canvas::Canvas::<PanelBatteryIcon, Message, Theme>::new(PanelBatteryIcon {
                 percentage: (self.percentage / 100.0) as f32,
                 charging: self.status == "Charging",
+                pulse: self.pulse,
             })
             .width(Length::Fixed(22.0))
             .height(Length::Fixed(14.0));
@@ -1368,13 +1461,26 @@ impl cosmic::Application for PowerMonitor {
                 Message::ConfigUpdated(update.config)
             });
 
-        Subscription::batch(vec![battery, config])
+        // Runs only while charging, below full, and with a pulsing fill on
+        // screen; unplugging or filling stops the ticks entirely.
+        let pulse = if self.charging_below_full() && self.battery_pulse_visible() {
+            cosmic::iced::time::every(Duration::from_millis(PULSE_TICK_MS))
+                .map(|_| Message::PulseTick)
+        } else {
+            Subscription::none()
+        };
+
+        Subscription::batch(vec![battery, config, pulse])
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PowerHistory, PowerMonitor, HISTORY_WINDOW};
+    use super::{
+        pulse_fill, pulse_wave, PowerHistory, PowerMonitor, HISTORY_WINDOW, PULSE_PERIOD,
+        PULSE_STRENGTH,
+    };
+    use cosmic::iced::Color;
     use std::time::{Duration, Instant};
 
     /// Builds the health inputs directly so the ratio can be checked against
@@ -1478,5 +1584,46 @@ mod tests {
         let (avg, peak) = history.stats(now).unwrap();
         assert!((avg - 18.75).abs() < 0.0001, "got {avg}");
         assert_eq!(peak, 40.0);
+    }
+
+    #[test]
+    fn pulse_fill_is_identity_at_zero_or_below() {
+        let base = Color::from_rgba(0.573, 0.812, 0.612, 1.0);
+        assert_eq!(pulse_fill(base, 0.0), base);
+        assert_eq!(pulse_fill(base, -1.0), base);
+    }
+
+    #[test]
+    fn pulse_fill_brightens_toward_white_and_clamps() {
+        let base = Color::from_rgba(0.2, 0.4, 0.6, 0.8);
+        let half = pulse_fill(base, 0.5);
+        let full = pulse_fill(base, 1.0);
+        let over = pulse_fill(base, 5.0);
+
+        for (b, h, f) in [
+            (base.r, half.r, full.r),
+            (base.g, half.g, full.g),
+            (base.b, half.b, full.b),
+        ] {
+            assert!(b < h && h < f, "expected {b} < {h} < {f}");
+        }
+        assert_eq!(full, over);
+        assert_eq!(full.a, base.a);
+        assert!((full.r - (base.r + (1.0 - base.r) * PULSE_STRENGTH)).abs() < 1e-6);
+        assert_eq!(pulse_fill(Color::WHITE, 1.0), Color::WHITE);
+    }
+
+    #[test]
+    fn pulse_wave_starts_at_base_and_peaks_mid_cycle() {
+        assert!(pulse_wave(Duration::ZERO).abs() < 1e-6);
+        let peak = pulse_wave(PULSE_PERIOD / 2);
+        assert!((peak - 1.0).abs() < 1e-5, "got {peak}");
+        let end = pulse_wave(PULSE_PERIOD);
+        assert!(end.abs() < 1e-4, "got {end}");
+
+        for frac in [0.1_f32, 0.25, 0.4, 0.6, 0.75, 0.9] {
+            let value = pulse_wave(PULSE_PERIOD.mul_f32(frac));
+            assert!((0.0..=1.0).contains(&value), "pulse {value} out of range");
+        }
     }
 }

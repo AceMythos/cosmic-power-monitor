@@ -73,7 +73,7 @@ fn read_battery_info(path: &Path) -> Result<BatteryInfo, String> {
     let energy_full = read_energy_wh(path, "energy_full")
         .or_else(|_| read_charge_as_energy_wh(path, "charge_full"))
         .unwrap_or(0.0);
-    let energy_rate = read_power_watts(path).unwrap_or(0.0);
+    let (status, energy_rate) = normalize_power(status, read_power_watts(path).unwrap_or(0.0));
 
     // Optional attributes. Never `?` these: a driver missing one of them must
     // still report its battery, just without the values that depend on it.
@@ -345,6 +345,26 @@ fn read_power_watts(base: &Path) -> Result<f64, String> {
     let current_ua = read_f64(base, "current_now")?;
     let voltage_uv = read_f64(base, "voltage_now")?;
     Ok((current_ua * voltage_uv) / 1_000_000_000_000.0)
+}
+
+/// Drivers disagree on the sign of `power_now`. Some publish a positive
+/// magnitude with the direction in `status`; macsmc publishes signed values
+/// (negative while discharging) and may keep `status` at "Not charging" while
+/// the battery is actually draining. Normalise to the positive-magnitude
+/// convention the applet uses, and promote such a draining "Not charging"
+/// state to "Discharging" so the panel shows watts and the time estimate
+/// instead of "Stopped".
+fn normalize_power(status: String, rate: f64) -> (String, f64) {
+    if rate < 0.0 {
+        let status = if status == "Not charging" || status.is_empty() {
+            "Discharging".to_string()
+        } else {
+            status
+        };
+        (status, -rate)
+    } else {
+        (status, rate)
+    }
 }
 
 #[cfg(test)]
@@ -645,6 +665,71 @@ mod tests {
         );
 
         assert!(collect_batteries(&dir).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn normalize_power_handles_signed_rates() {
+        let (status, rate) = normalize_power("Discharging".to_string(), -10.6);
+        assert_eq!(status, "Discharging");
+        assert!((rate - 10.6).abs() < f64::EPSILON);
+
+        let (status, rate) = normalize_power("Charging".to_string(), -20.0);
+        assert_eq!(status, "Charging");
+        assert!((rate - 20.0).abs() < f64::EPSILON);
+
+        let (status, rate) = normalize_power("Not charging".to_string(), -0.0);
+        assert_eq!(status, "Not charging");
+        assert_eq!(rate, 0.0);
+    }
+
+    #[test]
+    fn signed_discharging_battery_reports_magnitude_and_time() {
+        let dir = temp_supply("signed-discharging");
+        write_supply(
+            &dir,
+            "macsmc-battery",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("capacity", "35"),
+                ("energy_now", "26450000"),
+                ("energy_full", "75370000"),
+                ("power_now", "-44830000"),
+            ],
+        );
+
+        let data = poll_batteries_in(&dir).unwrap();
+
+        assert_eq!(data.status, "Discharging");
+        assert!((data.energy_rate - 44.83).abs() < 0.001);
+        assert!(data.time_to_empty > 0, "signed discharge needs an estimate");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn draining_not_charging_battery_is_promoted_to_discharging() {
+        let dir = temp_supply("signed-not-charging");
+        write_supply(
+            &dir,
+            "macsmc-battery",
+            &[
+                ("type", "Battery"),
+                ("status", "Not charging"),
+                ("capacity", "60"),
+                ("energy_now", "48000000"),
+                ("energy_full", "80000000"),
+                ("power_now", "-20000000"),
+            ],
+        );
+
+        let data = poll_batteries_in(&dir).unwrap();
+
+        assert_eq!(data.status, "Discharging");
+        assert!((data.energy_rate - 20.0).abs() < 0.001);
+        assert!(data.time_to_empty > 0, "draining battery needs an estimate");
 
         fs::remove_dir_all(&dir).unwrap();
     }

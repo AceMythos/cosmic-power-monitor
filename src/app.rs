@@ -888,6 +888,13 @@ impl canvas::Program<Message, cosmic::Theme> for BatteryIcon {
                 b.close();
             });
             let bolt_color = battery_on_color(theme, self.percentage.clamp(0.0, 1.0));
+            frame.stroke(
+                &bolt,
+                canvas::Stroke::default()
+                    .with_width(4.0)
+                    .with_color(fill_color)
+                    .with_line_join(canvas::LineJoin::Round),
+            );
             frame.fill(&bolt, bolt_color);
             frame.stroke(
                 &bolt,
@@ -1103,6 +1110,13 @@ impl canvas::Program<Message, cosmic::Theme> for PanelBatteryIcon {
                 b.line_to(cosmic::iced::Point::new(10.0, 7.0));
                 b.close();
             });
+            frame.stroke(
+                &bolt,
+                canvas::Stroke::default()
+                    .with_width(1.6)
+                    .with_color(fill_color)
+                    .with_line_join(canvas::LineJoin::Round),
+            );
             frame.fill(&bolt, battery_on_color(theme, percentage));
         }
 

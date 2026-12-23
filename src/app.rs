@@ -255,17 +255,6 @@ impl PowerMonitor {
         format!("{}{}{}", sign, Self::format_watts(watts), time)
     }
 
-    /// Capacity-based health, not laboratory-grade chemistry SoH: the kernel's
-    /// own `full` over `full_design`. Treats a missing or zero design capacity
-    /// as unknown rather than dividing by zero.
-    fn health_percentage(&self) -> Option<f64> {
-        let design = self.energy_full_design?;
-        if design <= 0.0 || self.energy_full <= 0.0 {
-            return None;
-        }
-        Some(self.energy_full / design * 100.0)
-    }
-
     /// A label/value row with the label filling the width, so every value in the
     /// popup shares one right edge. The value carries more weight than its label
     /// at the same size, so measurements read first without competing with the
@@ -611,7 +600,7 @@ impl PowerMonitor {
                     ));
                 }
             }
-        } else if let Some(health) = self.health_percentage() {
+        } else if let Some(health) = self.batteries.first().and_then(|b| b.health_percentage()) {
             health_rows.push(Self::detail_row(
                 fl!("battery-health"),
                 format!("{:.0}%", health),

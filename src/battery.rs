@@ -15,6 +15,7 @@ pub struct BatteryInfo {
     pub energy_full: f64,
     /// Optional: not every driver exposes energy_full_design.
     pub energy_full_design: Option<f64>,
+    pub(crate) charge_health: Option<f64>,
     /// Optional: kernel reports cycles as an integer, absent on many devices.
     pub cycle_count: Option<u64>,
     /// Optional: degrees C, the kernel reports tenths of a degree.
@@ -25,9 +26,9 @@ impl BatteryInfo {
     /// Capacity-based health for this specific battery. Kept per-device so a
     /// multi-battery machine never attributes one battery's ratio to another.
     pub fn health_percentage(&self) -> Option<f64> {
-        let design = self.energy_full_design?;
+        let design = self.energy_full_design.unwrap_or_default();
         if design <= 0.0 || self.energy_full <= 0.0 {
-            return None;
+            return self.charge_health;
         }
         Some(self.energy_full / design * 100.0)
     }
@@ -78,6 +79,15 @@ fn read_battery_info(path: &Path) -> Result<BatteryInfo, String> {
     // Optional attributes. Never `?` these: a driver missing one of them must
     // still report its battery, just without the values that depend on it.
     let energy_full_design = read_energy_wh(path, "energy_full_design").ok();
+    let charge_health = if energy_full_design.is_some_and(|d| d > 0.0) && energy_full > 0.0 {
+        None
+    } else {
+        read_f64(path, "charge_full")
+            .ok()
+            .zip(read_f64(path, "charge_full_design").ok())
+            .filter(|(full, design)| *full > 0.0 && *design > 0.0)
+            .map(|(full, design)| full / design * 100.0)
+    };
     let cycle_count = read_trimmed(path, "cycle_count")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -101,6 +111,7 @@ fn read_battery_info(path: &Path) -> Result<BatteryInfo, String> {
         energy,
         energy_full,
         energy_full_design,
+        charge_health,
         cycle_count,
         temperature,
     })
@@ -535,6 +546,31 @@ mod tests {
             fs::write(path.join(attr), value).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn reads_charge_health_without_voltage() {
+        let dir = temp_supply("charge-health");
+        let bat = write_supply(
+            &dir,
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("capacity", "24"),
+                ("charge_full", "4000000"),
+                ("charge_full_design", "5000000"),
+            ],
+        );
+        for cycles in [None, Some("0")] {
+            if let Some(value) = cycles {
+                fs::write(bat.join("cycle_count"), value).unwrap();
+            }
+            assert_eq!(
+                poll_batteries_in(&dir).unwrap().batteries[0].health_percentage(),
+                Some(80.0)
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

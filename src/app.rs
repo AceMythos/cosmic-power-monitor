@@ -1428,26 +1428,20 @@ impl cosmic::Application for PowerMonitor {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let battery = Subscription::run_with(
-            std::any::TypeId::of::<()>(),
-            |_state| {
-                futures_util::stream::unfold(
-                    (),
-                    |_| async move {
-                        let message = match battery::poll_batteries().await {
-                            Ok(data) => Some((Message::Update(data), ())),
-                            Err(e) => {
-                                log::debug!("poll_battery failed: {e}");
-                                Some((Message::NoBattery, ()))
-                            }
-                        };
-                        tokio::time::sleep(Duration::from_millis(POLL_MS.load(Ordering::Relaxed)))
-                            .await;
-                        message
-                    },
-                )
-            },
-        );
+        let battery = Subscription::run_with(std::any::TypeId::of::<()>(), |_state| {
+            futures_util::stream::unfold((), |_| async move {
+                // Startup already polls immediately. Wait before reading so
+                // the scheduled update doesn't hold a stale sample.
+                tokio::time::sleep(Duration::from_millis(POLL_MS.load(Ordering::Relaxed))).await;
+                match battery::poll_batteries().await {
+                    Ok(data) => Some((Message::Update(data), ())),
+                    Err(e) => {
+                        log::debug!("poll_battery failed: {e}");
+                        Some((Message::NoBattery, ()))
+                    }
+                }
+            })
+        });
 
         // Picks up edits made to the config file directly, and keeps multiple
         // instances of the applet in agreement.

@@ -57,22 +57,21 @@ fn read_battery_info(path: &Path) -> Result<BatteryInfo, String> {
         .to_string();
 
     let status = read_trimmed(path, "status").unwrap_or_default();
+    let energy = read_energy_wh(path, "energy_now").ok();
+    let energy_full = read_energy_wh(path, "energy_full").ok();
     let percentage = read_f64(path, "capacity")
-        .or_else(|_| {
-            let energy = read_f64(path, "energy_now")?;
-            let energy_full = read_f64(path, "energy_full")?;
-            if energy_full <= 0.0 {
-                return Err("energy_full is zero".to_string());
-            }
-            Ok((energy / energy_full) * 100.0)
+        .ok()
+        .or_else(|| {
+            let (now, full) = energy.zip(energy_full)?;
+            (full > 0.0).then(|| now / full * 100.0)
         })
         .unwrap_or(0.0);
 
-    let energy = read_energy_wh(path, "energy_now")
-        .or_else(|_| read_charge_as_energy_wh(path, "charge_now"))
+    let energy = energy
+        .or_else(|| read_charge_as_energy_wh(path, "charge_now").ok())
         .unwrap_or(0.0);
-    let energy_full = read_energy_wh(path, "energy_full")
-        .or_else(|_| read_charge_as_energy_wh(path, "charge_full"))
+    let energy_full = energy_full
+        .or_else(|| read_charge_as_energy_wh(path, "charge_full").ok())
         .unwrap_or(0.0);
     let (status, energy_rate) = normalize_power(status, read_power_watts(path).unwrap_or(0.0));
 
@@ -546,6 +545,21 @@ mod tests {
             fs::write(path.join(attr), value).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn derives_percentage_from_energy_when_capacity_is_missing() {
+        let dir = temp_supply("energy-percentage");
+        let bat = write_supply(
+            &dir,
+            "BAT0",
+            &[("energy_now", "12500000"), ("energy_full", "50000000")],
+        );
+        let info = read_battery_info(&bat).unwrap();
+        assert_eq!(info.percentage, 25.0);
+        assert_eq!(info.energy, 12.5);
+        assert_eq!(info.energy_full, 50.0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,18 +1,29 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use log::{debug, error, warn};
 
 const POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
 
+/// Topology and slow metadata (design capacity, cycle count, charge limit) do
+/// not change at watt-poll speed. Re-checking them every few seconds still
+/// detects hotplugged batteries and threshold edits promptly while keeping the
+/// 4 Hz active loop to live readings only.
+const METADATA_REFRESH: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, Default)]
 pub struct BatteryInfo {
     pub name: String,
-    pub energy_rate: f64,
-    pub percentage: f64,
+    /// Magnitude in watts. `None` means the driver exposed no usable rate,
+    /// which is different from a real zero-watt reading.
+    pub energy_rate: Option<f64>,
+    pub percentage: Option<f64>,
     pub status: String,
-    pub energy: f64,
-    pub energy_full: f64,
+    pub energy: Option<f64>,
+    pub energy_full: Option<f64>,
     /// Optional: not every driver exposes energy_full_design.
     pub energy_full_design: Option<f64>,
     pub(crate) charge_health: Option<f64>,
@@ -20,36 +31,143 @@ pub struct BatteryInfo {
     pub cycle_count: Option<u64>,
     /// Optional: degrees C, the kernel reports tenths of a degree.
     pub temperature: Option<f64>,
+    /// Optional: kernel charge-control end threshold, as a percentage.
+    pub charge_limit: Option<f64>,
 }
 
 impl BatteryInfo {
     /// Capacity-based health for this specific battery. Kept per-device so a
     /// multi-battery machine never attributes one battery's ratio to another.
     pub fn health_percentage(&self) -> Option<f64> {
-        let design = self.energy_full_design.unwrap_or_default();
-        if design <= 0.0 || self.energy_full <= 0.0 {
-            return self.charge_health;
+        if let (Some(design), Some(full)) = (
+            self.energy_full_design.filter(|design| *design > 0.0),
+            self.energy_full.filter(|full| *full > 0.0),
+        ) {
+            return Some(full / design * 100.0);
         }
-        Some(self.energy_full / design * 100.0)
+        self.charge_health
+    }
+
+    /// True when at least one live value could be read. A directory that
+    /// vanished after discovery otherwise turns into an all-`None` ghost entry.
+    fn has_usable_reading(&self) -> bool {
+        self.percentage.is_some()
+            || self.energy_rate.is_some()
+            || self.energy.is_some()
+            || !self.status.is_empty()
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct BatteryData {
-    pub energy_rate: f64,
-    pub percentage: f64,
+    pub energy_rate: Option<f64>,
+    pub percentage: Option<f64>,
     pub status: String,
-    pub time_to_empty: i64,
-    pub time_to_full: i64,
-    pub energy: f64,
-    pub energy_full: f64,
+    pub energy: Option<f64>,
+    pub energy_full: Option<f64>,
     pub energy_full_design: Option<f64>,
     pub cycle_count: Option<u64>,
     pub temperature: Option<f64>,
+    pub charge_limit: Option<f64>,
     pub batteries: Vec<BatteryInfo>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollError {
+    /// No system or fallback battery exists under power_supply.
+    Absent,
+    /// A battery path exists but its readings could not be used.
+    Unreadable,
+}
+
+impl std::fmt::Display for PollError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("no battery detected"),
+            Self::Unreadable => f.write_str("battery data unreadable"),
+        }
+    }
+}
+
+/// Static values cached between metadata refreshes. Live values (percentage,
+/// power, energy, status, temperature) are still read on every poll.
+#[derive(Debug, Clone, Default)]
+struct StaticMeta {
+    energy_full_design: Option<f64>,
+    charge_full_design: Option<f64>,
+    cycle_count: Option<u64>,
+    charge_limit: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+struct SupplyCache {
+    dir: Option<PathBuf>,
+    paths_checked: Option<Instant>,
+    paths: Vec<PathBuf>,
+    meta: HashMap<PathBuf, StaticMeta>,
+}
+
+impl SupplyCache {
+    fn sample(&mut self, dir: &Path, now: Instant) -> Result<BatteryData, PollError> {
+        let topology_stale = self.dir.as_deref() != Some(dir)
+            || self
+                .paths_checked
+                .is_none_or(|checked| now.duration_since(checked) >= METADATA_REFRESH);
+        if topology_stale {
+            self.paths = collect_batteries(dir)?;
+            self.dir = Some(dir.to_path_buf());
+            self.paths_checked = Some(now);
+            // Static attributes are read once per topology refresh, so a
+            // battery replaced under the same name also gets fresh metadata.
+            self.meta = self
+                .paths
+                .iter()
+                .map(|path| (path.clone(), read_static_meta(path)))
+                .collect();
+        }
+
+        let result = poll_paths(&self.paths, |path| {
+            self.meta
+                .get(path)
+                .ok_or_else(|| "missing static battery metadata".to_string())
+                .and_then(|meta| read_battery_info_with(path, Some(meta)))
+        });
+        if result.is_err() {
+            // Do not keep reusing an empty topology after a read failure;
+            // rediscover supplies on the next attempt.
+            self.paths_checked = None;
+        }
+        result
+    }
+}
+
+static SUPPLY_CACHE: LazyLock<Mutex<SupplyCache>> =
+    LazyLock::new(|| Mutex::new(SupplyCache::default()));
+
+fn read_static_meta(path: &Path) -> StaticMeta {
+    StaticMeta {
+        energy_full_design: read_energy_wh(path, "energy_full_design").ok(),
+        charge_full_design: read_f64(path, "charge_full_design").ok(),
+        cycle_count: read_trimmed(path, "cycle_count")
+            .ok()
+            .and_then(|value| value.parse().ok()),
+        charge_limit: read_trimmed(path, "charge_control_end_threshold")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|limit| *limit > 0.0 && *limit <= 100.0),
+    }
+}
+
+#[cfg(test)]
 fn read_battery_info(path: &Path) -> Result<BatteryInfo, String> {
+    let meta = read_static_meta(path);
+    read_battery_info_with(path, Some(&meta))
+}
+
+fn read_battery_info_with(
+    path: &Path,
+    meta: Option<&StaticMeta>,
+) -> Result<BatteryInfo, String> {
     let name = path
         .file_name()
         .unwrap_or_default()
@@ -57,43 +175,72 @@ fn read_battery_info(path: &Path) -> Result<BatteryInfo, String> {
         .to_string();
 
     let status = read_trimmed(path, "status").unwrap_or_default();
-    let energy = read_energy_wh(path, "energy_now").ok();
+    let energy_now = read_energy_wh(path, "energy_now").ok();
     let energy_full = read_energy_wh(path, "energy_full").ok();
+    let charge_now = read_trimmed(path, "charge_now")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok());
+    let charge_full = read_trimmed(path, "charge_full")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok());
+    let voltage = read_f64(path, "voltage_now").ok();
+
+    // Charge-only drivers can still yield a percentage without voltage,
+    // energy readings, or a capacity attribute.
     let percentage = read_f64(path, "capacity")
         .ok()
         .or_else(|| {
-            let (now, full) = energy.zip(energy_full)?;
-            (full > 0.0).then(|| now / full * 100.0)
+            let (now, full) = energy_now.zip(energy_full)?;
+            (full > 0.0).then_some(now / full * 100.0)
         })
-        .unwrap_or(0.0);
+        .or_else(|| {
+            let (now, full) = charge_now.zip(charge_full)?;
+            (full > 0.0).then_some(now / full * 100.0)
+        })
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 100.0));
 
-    let energy = energy
-        .or_else(|| read_charge_as_energy_wh(path, "charge_now").ok())
-        .unwrap_or(0.0);
-    let energy_full = energy_full
-        .or_else(|| read_charge_as_energy_wh(path, "charge_full").ok())
-        .unwrap_or(0.0);
-    let (status, energy_rate) = normalize_power(status, read_power_watts(path).unwrap_or(0.0));
+    let energy = energy_now.or_else(|| {
+        let (now, voltage) = charge_now.zip(voltage)?;
+        Some(now * voltage / 1_000_000_000_000.0)
+    });
+    let energy_full = energy_full.or_else(|| {
+        let (full, voltage) = charge_full.zip(voltage)?;
+        Some(full * voltage / 1_000_000_000_000.0)
+    });
+    let (status, energy_rate) = match read_power_watts(path).ok() {
+        Some(rate) => {
+            let (status, rate) = normalize_power(status, rate);
+            (status, Some(rate))
+        }
+        None => (status, None),
+    };
 
     // Optional attributes. Never `?` these: a driver missing one of them must
     // still report its battery, just without the values that depend on it.
-    let energy_full_design = read_energy_wh(path, "energy_full_design").ok();
-    let charge_health = if energy_full_design.is_some_and(|d| d > 0.0) && energy_full > 0.0 {
+    let fresh_meta;
+    let meta = match meta {
+        Some(meta) => meta,
+        None => {
+            fresh_meta = read_static_meta(path);
+            &fresh_meta
+        }
+    };
+    let energy_full_design = meta.energy_full_design;
+    let charge_health = if energy_full_design.is_some_and(|design| design > 0.0)
+        && energy_full.is_some_and(|full| full > 0.0)
+    {
         None
     } else {
-        read_f64(path, "charge_full")
-            .ok()
-            .zip(read_f64(path, "charge_full_design").ok())
+        charge_full
+            .zip(meta.charge_full_design)
             .filter(|(full, design)| *full > 0.0 && *design > 0.0)
             .map(|(full, design)| full / design * 100.0)
     };
-    let cycle_count = read_trimmed(path, "cycle_count")
-        .ok()
-        .and_then(|v| v.parse().ok());
     let temperature = read_f64(path, "temp").ok().map(|t| t / 10.0);
 
     debug!(
-        "poll: battery={} {:.1}% status={} rate={:.3}W energy={:.2}Wh full={:.2}Wh",
+        "poll: battery={} pct={:?} status={} rate={:?}W energy={:?}Wh full={:?}Wh",
         path.display(),
         percentage,
         status,
@@ -111,72 +258,98 @@ fn read_battery_info(path: &Path) -> Result<BatteryInfo, String> {
         energy_full,
         energy_full_design,
         charge_health,
-        cycle_count,
+        cycle_count: meta.cycle_count,
         temperature,
+        charge_limit: meta.charge_limit,
     })
 }
 
-pub async fn poll_batteries() -> Result<BatteryData, String> {
-    poll_batteries_in(Path::new(POWER_SUPPLY_DIR))
+pub async fn poll_batteries() -> Result<BatteryData, PollError> {
+    tokio::task::spawn_blocking(|| {
+        let mut cache = SUPPLY_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.sample(Path::new(POWER_SUPPLY_DIR), Instant::now())
+    })
+    .await
+    .map_err(|error| {
+        warn!("battery poll worker failed: {error}");
+        PollError::Unreadable
+    })?
 }
 
-fn poll_batteries_in(dir: &Path) -> Result<BatteryData, String> {
+#[cfg(test)]
+fn poll_batteries_in(dir: &Path) -> Result<BatteryData, PollError> {
     let paths = collect_batteries(dir)?;
+    poll_paths(&paths, read_battery_info)
+}
+
+fn poll_paths(
+    paths: &[PathBuf],
+    mut read: impl FnMut(&Path) -> Result<BatteryInfo, String>,
+) -> Result<BatteryData, PollError> {
     let mut infos = Vec::with_capacity(paths.len());
 
-    for path in &paths {
-        match read_battery_info(path) {
-            Ok(info) => infos.push(info),
-            Err(e) => warn!("failed to read {}: {}", path.display(), e),
+    for path in paths {
+        match read(path) {
+            Ok(info) if info.has_usable_reading() => infos.push(info),
+            Ok(_) => debug!("no usable readings from {}", path.display()),
+            Err(error) => debug!("failed to read {}: {error}", path.display()),
         }
     }
 
     if infos.is_empty() {
-        return Err("No battery data readable".to_string());
+        return Err(PollError::Unreadable);
     }
 
-    let energy: f64 = infos.iter().map(|b| b.energy).sum();
-    let energy_full: f64 = infos.iter().map(|b| b.energy_full).sum();
-    let energy_rate: f64 = infos.iter().map(|b| b.energy_rate).sum();
+    fn total(
+        mut values: impl Iterator<Item = Option<f64>>,
+    ) -> Option<f64> {
+        values.try_fold(0.0, |sum, value| value.map(|value| sum + value))
+    }
+    let energy = total(infos.iter().map(|battery| battery.energy));
+    let energy_full = total(infos.iter().map(|battery| battery.energy_full));
+    let energy_full_design = total(infos.iter().map(|battery| battery.energy_full_design));
     let percentage = aggregate_percentage(&infos);
+    let (status, energy_rate) = aggregate_flow(&infos);
 
-    let status = aggregate_status(&infos);
-
-    let (time_to_empty, time_to_full) = estimate_times(&status, energy, energy_full, energy_rate);
-
-    // Design capacity only counts when every battery reports one, so a partial
-    // set never yields a health figure built on half the inputs.
-    let energy_full_design = infos.iter().try_fold(0.0, |acc, b| {
-        b.energy_full_design.map(|d| acc + d)
+    // These are per-device properties, not totals. Multi-battery popups show
+    // each battery's own value; the aggregate is only used for single batteries.
+    let cycle_count = infos.iter().find_map(|battery| battery.cycle_count);
+    let temperature = infos.iter().find_map(|battery| battery.temperature);
+    let charge_limit = infos.first().and_then(|first| first.charge_limit).filter(|limit| {
+        infos
+            .iter()
+            .all(|battery| battery.charge_limit == Some(*limit))
     });
-
-    // These are per-device properties, not totals, so the first battery that
-    // reports one wins.
-    let cycle_count = infos.iter().find_map(|b| b.cycle_count);
-    let temperature = infos.iter().find_map(|b| b.temperature);
 
     Ok(BatteryData {
         energy_rate,
         percentage,
         status,
-        time_to_empty,
-        time_to_full,
         energy,
         energy_full,
         energy_full_design,
         cycle_count,
         temperature,
+        charge_limit,
         batteries: infos,
     })
 }
 
-fn collect_batteries(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
+fn collect_batteries(dir: &Path) -> Result<Vec<PathBuf>, PollError> {
+    let entries = fs::read_dir(dir).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            PollError::Absent
+        } else {
+            PollError::Unreadable
+        }
+    })?;
     let mut system = Vec::new();
     let mut peripheral = Vec::new();
 
     for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
+        let entry = entry.map_err(|_| PollError::Unreadable)?;
         let path = entry.path();
         if !path.is_dir() {
             continue;
@@ -225,7 +398,7 @@ fn collect_batteries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     }
 
     error!("no battery detected under {}", dir.display());
-    Err("No battery detected".to_string())
+    Err(PollError::Absent)
 }
 
 /// A `type=Battery` supply is not necessarily the machine's battery. Two
@@ -280,47 +453,76 @@ fn aggregate_status(infos: &[BatteryInfo]) -> String {
         .unwrap_or_default()
 }
 
+/// Aggregate flow direction and magnitude. Two batteries can move energy in
+/// opposite directions; summing raw magnitudes would overstate the net draw.
+/// Mixed flows are netted with charging positive and discharging negative.
+fn aggregate_flow(infos: &[BatteryInfo]) -> (String, Option<f64>) {
+    let has_charging = infos.iter().any(|battery| battery.status == "Charging");
+    let has_discharging = infos
+        .iter()
+        .any(|battery| battery.status == "Discharging");
+
+    if has_charging && has_discharging {
+        let mut net = 0.0;
+        for battery in infos {
+            let Some(rate) = battery.energy_rate else {
+                return (aggregate_status(infos), None);
+            };
+            match battery.status.as_str() {
+                "Charging" => net += rate,
+                "Discharging" => net -= rate,
+                _ => {}
+            }
+        }
+        return if net > 0.0 {
+            ("Charging".to_string(), Some(net))
+        } else if net < 0.0 {
+            ("Discharging".to_string(), Some(-net))
+        } else {
+            ("Not charging".to_string(), Some(0.0))
+        };
+    }
+
+    let status = aggregate_status(infos);
+    if status == "Full" || status == "Fully Charged" {
+        return ("Full".to_string(), Some(0.0));
+    }
+    let rate = infos
+        .iter()
+        .try_fold(0.0, |sum, battery| battery.energy_rate.map(|rate| sum + rate));
+    (status, rate)
+}
+
 /// Prefer the energy-weighted level when every battery exposes usable energy
 /// values. Drivers that only publish `capacity` have no Wh readings, so fall
 /// back to the mean capacity instead of rendering 0%.
-fn aggregate_percentage(infos: &[BatteryInfo]) -> f64 {
-    let all_have_energy = infos.iter().all(|b| {
-        b.energy_full > 0.0 && (b.energy > 0.0 || b.percentage <= 0.0)
+fn aggregate_percentage(infos: &[BatteryInfo]) -> Option<f64> {
+    let all_have_energy = infos.iter().all(|battery| {
+        battery.energy_full.is_some_and(|full| full > 0.0)
+            && (battery.energy.is_some_and(|energy| energy > 0.0)
+                || battery.percentage == Some(0.0))
     });
 
     if all_have_energy {
-        let energy: f64 = infos.iter().map(|b| b.energy).sum();
-        let energy_full: f64 = infos.iter().map(|b| b.energy_full).sum();
+        let energy: f64 = infos.iter().filter_map(|battery| battery.energy).sum();
+        let energy_full: f64 = infos
+            .iter()
+            .filter_map(|battery| battery.energy_full)
+            .sum();
         if energy_full > 0.0 {
-            return 100.0 * energy / energy_full;
+            return Some(100.0 * energy / energy_full);
         }
     }
 
-    let mut total = 0.0;
-    let mut count = 0_u32;
-    for battery in infos {
-        if battery.percentage.is_finite() {
-            total += battery.percentage;
-            count += 1;
-        }
-    }
-
-    if count > 0 {
-        total / f64::from(count)
+    let known: Vec<f64> = infos
+        .iter()
+        .filter_map(|battery| battery.percentage)
+        .filter(|percentage| percentage.is_finite())
+        .collect();
+    if known.is_empty() {
+        None
     } else {
-        0.0
-    }
-}
-
-fn estimate_times(status: &str, energy: f64, energy_full: f64, energy_rate: f64) -> (i64, i64) {
-    if energy_rate <= 0.0 {
-        return (0, 0);
-    }
-
-    match status {
-        "Discharging" => (((energy / energy_rate) * 3600.0) as i64, 0),
-        "Charging" => (0, (((energy_full - energy).max(0.0) / energy_rate) * 3600.0) as i64),
-        _ => (0, 0),
+        Some(known.iter().sum::<f64>() / known.len() as f64)
     }
 }
 
@@ -331,20 +533,19 @@ fn read_trimmed(base: &Path, file: &str) -> Result<String, String> {
 }
 
 fn read_f64(base: &Path, file: &str) -> Result<f64, String> {
-    read_trimmed(base, file)?
+    let value = read_trimmed(base, file)?;
+    let parsed = value
         .parse::<f64>()
-        .map_err(|e| format!("{}: {}", base.join(file).display(), e))
+        .map_err(|e| format!("{}: {}", base.join(file).display(), e))?;
+    if parsed.is_finite() {
+        Ok(parsed)
+    } else {
+        Err(format!("{}: non-finite value {value}", base.join(file).display()))
+    }
 }
 
 fn read_energy_wh(base: &Path, file: &str) -> Result<f64, String> {
     Ok(read_f64(base, file)? / 1_000_000.0)
-}
-
-fn read_charge_as_energy_wh(base: &Path, file: &str) -> Result<f64, String> {
-    let charge_ua_h = read_f64(base, file)?;
-    let voltage_uv = read_f64(base, "voltage_now")?;
-
-    Ok((charge_ua_h * voltage_uv) / 1_000_000_000_000.0)
 }
 
 fn read_power_watts(base: &Path) -> Result<f64, String> {
@@ -421,7 +622,7 @@ mod tests {
     fn capacity_battery(name: &str, percentage: f64) -> BatteryInfo {
         BatteryInfo {
             name: name.to_string(),
-            percentage,
+            percentage: Some(percentage),
             ..BatteryInfo::default()
         }
     }
@@ -429,9 +630,9 @@ mod tests {
     fn energy_battery(name: &str, energy: f64, energy_full: f64) -> BatteryInfo {
         BatteryInfo {
             name: name.to_string(),
-            energy,
-            energy_full,
-            percentage: 100.0 * energy / energy_full,
+            energy: Some(energy),
+            energy_full: Some(energy_full),
+            percentage: Some(100.0 * energy / energy_full),
             ..BatteryInfo::default()
         }
     }
@@ -442,7 +643,9 @@ mod tests {
             capacity_battery("BAT0", 80.0),
             capacity_battery("BAT1", 40.0),
         ];
-        assert!((aggregate_percentage(&infos) - 60.0).abs() < f64::EPSILON);
+        assert!(
+            (aggregate_percentage(&infos).unwrap() - 60.0).abs() < f64::EPSILON
+        );
     }
 
     #[test]
@@ -451,7 +654,7 @@ mod tests {
             energy_battery("BAT0", 60.0, 100.0),
             energy_battery("BAT1", 20.0, 50.0),
         ];
-        let percentage = aggregate_percentage(&infos);
+        let percentage = aggregate_percentage(&infos).unwrap();
         assert!((percentage - (80.0 / 150.0 * 100.0)).abs() < 0.0001);
     }
 
@@ -461,7 +664,9 @@ mod tests {
             capacity_battery("BAT0", 80.0),
             energy_battery("BAT1", 25.0, 50.0),
         ];
-        assert!((aggregate_percentage(&infos) - 65.0).abs() < f64::EPSILON);
+        assert!(
+            (aggregate_percentage(&infos).unwrap() - 65.0).abs() < f64::EPSILON
+        );
     }
 
     #[test]
@@ -485,7 +690,7 @@ mod tests {
         assert_eq!(battery.health_percentage(), None);
 
         battery.energy_full_design = Some(50.0);
-        battery.energy_full = 0.0;
+        battery.energy_full = Some(0.0);
         assert_eq!(battery.health_percentage(), None);
     }
 
@@ -556,9 +761,9 @@ mod tests {
             &[("energy_now", "12500000"), ("energy_full", "50000000")],
         );
         let info = read_battery_info(&bat).unwrap();
-        assert_eq!(info.percentage, 25.0);
-        assert_eq!(info.energy, 12.5);
-        assert_eq!(info.energy_full, 50.0);
+        assert_eq!(info.percentage, Some(25.0));
+        assert_eq!(info.energy, Some(12.5));
+        assert_eq!(info.energy_full, Some(50.0));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -622,10 +827,11 @@ mod tests {
         assert_eq!(data.batteries.len(), 1, "peripheral joined the totals");
         assert_eq!(data.batteries[0].name, "BAT0");
         assert_eq!(data.status, "Discharging");
-        assert!((data.percentage - 100.0 * 15.5 / 65.6).abs() < 0.0001);
-        assert!((data.energy - 15.5).abs() < 0.0001);
-        assert!((data.energy_full - 65.6).abs() < 0.0001);
-        assert!(data.time_to_empty > 0, "time to empty needs a real status");
+        assert!(
+            (data.percentage.unwrap() - 100.0 * 15.5 / 65.6).abs() < 0.0001
+        );
+        assert!((data.energy.unwrap() - 15.5).abs() < 0.0001);
+        assert!((data.energy_full.unwrap() - 65.6).abs() < 0.0001);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -753,8 +959,7 @@ mod tests {
         let data = poll_batteries_in(&dir).unwrap();
 
         assert_eq!(data.status, "Discharging");
-        assert!((data.energy_rate - 44.83).abs() < 0.001);
-        assert!(data.time_to_empty > 0, "signed discharge needs an estimate");
+        assert!((data.energy_rate.unwrap() - 44.83).abs() < 0.001);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -778,8 +983,208 @@ mod tests {
         let data = poll_batteries_in(&dir).unwrap();
 
         assert_eq!(data.status, "Discharging");
-        assert!((data.energy_rate - 20.0).abs() < 0.001);
-        assert!(data.time_to_empty > 0, "draining battery needs an estimate");
+        assert!((data.energy_rate.unwrap() - 20.0).abs() < 0.001);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_power_is_none_not_zero() {
+        let dir = temp_supply("missing-power");
+        write_supply(
+            &dir,
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("capacity", "50"),
+            ],
+        );
+
+        let data = poll_batteries_in(&dir).unwrap();
+
+        assert_eq!(data.energy_rate, None);
+        assert_eq!(data.batteries[0].energy_rate, None);
+        assert_eq!(data.percentage, Some(50.0));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn charge_only_percentage_works_without_voltage() {
+        let dir = temp_supply("charge-only");
+        write_supply(
+            &dir,
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("charge_now", "2500000"),
+                ("charge_full", "10000000"),
+            ],
+        );
+
+        let data = poll_batteries_in(&dir).unwrap();
+        let info = &data.batteries[0];
+
+        assert_eq!(info.percentage, Some(25.0));
+        assert_eq!(data.percentage, Some(25.0));
+        assert_eq!(info.energy, None);
+        assert_eq!(info.energy_full, None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn flow_battery(name: &str, status: &str, watts: Option<f64>) -> BatteryInfo {
+        BatteryInfo {
+            name: name.to_string(),
+            status: status.to_string(),
+            energy_rate: watts,
+            ..BatteryInfo::default()
+        }
+    }
+
+    #[test]
+    fn mixed_flows_are_netted_with_charging_positive() {
+        let infos = [
+            flow_battery("BAT0", "Charging", Some(30.0)),
+            flow_battery("BAT1", "Discharging", Some(10.0)),
+        ];
+        let (status, rate) = aggregate_flow(&infos);
+        assert_eq!(status, "Charging");
+        assert_eq!(rate, Some(20.0));
+
+        let infos = [
+            flow_battery("BAT0", "Charging", Some(10.0)),
+            flow_battery("BAT1", "Discharging", Some(30.0)),
+        ];
+        let (status, rate) = aggregate_flow(&infos);
+        assert_eq!(status, "Discharging");
+        assert_eq!(rate, Some(20.0));
+
+        let infos = [
+            flow_battery("BAT0", "Charging", Some(10.0)),
+            flow_battery("BAT1", "Discharging", Some(10.0)),
+        ];
+        assert_eq!(aggregate_flow(&infos), ("Not charging".to_string(), Some(0.0)));
+    }
+
+    #[test]
+    fn mixed_flows_with_an_unknown_rate_do_not_invent_a_total() {
+        let infos = [
+            flow_battery("BAT0", "Charging", Some(30.0)),
+            flow_battery("BAT1", "Discharging", None),
+        ];
+        let (_status, rate) = aggregate_flow(&infos);
+        assert_eq!(rate, None);
+    }
+
+    #[test]
+    fn full_battery_reports_zero_watts_even_without_a_rate() {
+        let infos = [flow_battery("BAT0", "Full", None)];
+        assert_eq!(aggregate_flow(&infos), ("Full".to_string(), Some(0.0)));
+    }
+
+    #[test]
+    fn charge_limit_is_parsed_and_validated() {
+        let dir = temp_supply("charge-limit");
+        let bat = write_supply(
+            &dir,
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Not charging"),
+                ("capacity", "80"),
+                ("charge_control_end_threshold", "80"),
+            ],
+        );
+        let info = read_battery_info(&bat).unwrap();
+        assert_eq!(info.charge_limit, Some(80.0));
+        assert_eq!(poll_batteries_in(&dir).unwrap().charge_limit, Some(80.0));
+
+        for invalid in ["0", "101", "not-a-number"] {
+            fs::write(bat.join("charge_control_end_threshold"), invalid).unwrap();
+            let info = read_battery_info(&bat).unwrap();
+            assert_eq!(info.charge_limit, None, "limit {invalid} was accepted");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn poll_ignores_battery_with_no_usable_readings() {
+        let paths = vec![PathBuf::from("BAT0")];
+        let result = poll_paths(&paths, |_| Ok(BatteryInfo::default()));
+        assert_eq!(result.unwrap_err(), PollError::Unreadable);
+    }
+
+    #[test]
+    fn absent_battery_is_distinct_from_unreadable() {
+        let dir = temp_supply("absent");
+        let absent = poll_batteries_in(&dir).unwrap_err();
+        assert_eq!(absent, PollError::Absent);
+
+        let paths = vec![PathBuf::from("missing")];
+        let unreadable = poll_paths(&paths, |_| Err("read failed".to_string())).unwrap_err();
+        assert_eq!(unreadable, PollError::Unreadable);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn supply_cache_refreshes_topology_and_static_metadata_on_interval() {
+        let dir = temp_supply("cache-topology");
+        let bat0 = write_supply(
+            &dir,
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("capacity", "50"),
+                ("power_now", "10000000"),
+                ("cycle_count", "10"),
+            ],
+        );
+        let start = Instant::now();
+        let mut cache = SupplyCache::default();
+
+        let first = cache.sample(&dir, start).unwrap();
+        assert_eq!(first.batteries.len(), 1);
+        assert_eq!(first.energy_rate, Some(10.0));
+        assert_eq!(first.batteries[0].cycle_count, Some(10));
+        assert_eq!(first.charge_limit, None);
+
+        // Live readings update immediately, but topology and slow metadata
+        // stay cached until the refresh interval elapses.
+        fs::write(bat0.join("power_now"), "20000000").unwrap();
+        fs::write(bat0.join("cycle_count"), "20").unwrap();
+        fs::write(bat0.join("charge_control_end_threshold"), "80").unwrap();
+        write_supply(
+            &dir,
+            "BAT1",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("capacity", "60"),
+                ("power_now", "5000000"),
+            ],
+        );
+
+        let cached = cache
+            .sample(&dir, start + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(cached.energy_rate, Some(20.0));
+        assert_eq!(cached.batteries.len(), 1);
+        assert_eq!(cached.batteries[0].cycle_count, Some(10));
+        assert_eq!(cached.charge_limit, None);
+
+        let refreshed = cache.sample(&dir, start + METADATA_REFRESH).unwrap();
+        assert_eq!(refreshed.batteries.len(), 2);
+        assert_eq!(refreshed.batteries[0].cycle_count, Some(20));
+        assert_eq!(refreshed.batteries[0].charge_limit, Some(80.0));
+        // BAT1 has no threshold, so the aggregate does not claim one.
+        assert_eq!(refreshed.charge_limit, None);
+        assert_eq!(refreshed.energy_rate, Some(25.0));
 
         fs::remove_dir_all(&dir).unwrap();
     }

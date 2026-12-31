@@ -64,6 +64,14 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="3.0.0" date="2026-12-31">
+      <url type="details">https://github.com/AceMythos/cosmic-power-monitor/releases/tag/v3.0.0</url>
+      <description>
+        <p>v3 popup with a cached, signed 30-minute power trend: charging and discharging are drawn above and below zero, AC transitions and missing samples stay visible, and hovering shows the exact watts and age of each point. Average power is now time-weighted and peak uses the raw magnitude.</p>
+        <p>Per-battery details include energy, health, temperature, cycle count, and the kernel charge limit when the hardware exposes it, with a "limit reached" note at the threshold. Time estimates are smoothed and reset when charging direction changes.</p>
+        <p>Unavailable driver readings now show a dash instead of 0% or 0 W. Mixed charging and discharging batteries are netted instead of summed. Transient read failures keep the last reading and history, repeated failures mark readings stale and back off polling, and static battery metadata is cached between refreshes.</p>
+      </description>
+    </release>
     <release version="0.2.2" date="2026-11-27">
       <url type="details">https://github.com/AceMythos/cosmic-power-monitor/releases/tag/v0.2.2</url>
       <description>

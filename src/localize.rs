@@ -24,6 +24,9 @@ macro_rules! fl {
     ($message_id:literal) => {{
         i18n_embed_fl::fl!($crate::localize::LANGUAGE_LOADER, $message_id)
     }};
+    ($message_id:literal, $name:ident = $value:expr) => {{
+        i18n_embed_fl::fl!($crate::localize::LANGUAGE_LOADER, $message_id, $name = $value)
+    }};
 }
 
 fn localizer() -> Box<dyn Localizer> {

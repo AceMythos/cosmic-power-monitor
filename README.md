@@ -1,5 +1,5 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-0.1.9-blue)
+![Version](https://img.shields.io/badge/version-3.0.0-blue)
 
 # Power Monitor for the COSMIC Desktop
 
@@ -18,8 +18,10 @@ If this saves you guesswork, star the repo.
 ## What it does
 
 - Panel shows a theme-aware battery glyph and watts: `-12.7W(2h 10m)` discharging, `+26.5W(1h 36m)` charging, `✓ Full` when fully charged
-- Popup displays percentage, status, charge/discharge rate, a 30-minute power trend, capacity, per-battery bars, health, and time remaining
-- Polls `/sys/class/power_supply` 4 times per second
+- Popup displays percentage, status, charge/discharge rate, a signed 30-minute power trend with hover readout, capacity, per-battery bars, health, charge limit when supported, and smoothed time remaining
+- Polls `/sys/class/power_supply` up to 4 times per second while active, then backs off when no battery is present or readings stay unreadable
+- Caches topology and static battery metadata between refreshes, keeping the active loop to live readings
+- Shows `—` for readings the driver does not expose instead of inventing 0% or 0 W; keeps the last good reading and history through transient failures
 
 ## Install
 
@@ -56,7 +58,7 @@ Then add **Power Monitor** to your panel via COSMIC Settings -> Desktop -> Panel
 
 The applet reads `power_now` from the kernel power-supply interface in `/sys/class/power_supply/`. It aggregates every **system** battery the kernel reports as `type=Battery` that exposes a battery reading (`capacity`, `energy_now`, or `charge_now`), summing their energy and power. Peripheral batteries (stylus, headset, gamepad) are skipped: drivers mark them with `scope=Device` or name them `hid-<id>-battery-<n>`, and counting a 0% peripheral would drag the panel reading down. If a machine reports only peripheral batteries, the applet falls back to those instead of reporting nothing. If `power_now` is unavailable, it derives watts from `current_now * voltage_now`.
 
-The number is battery charge/discharge power, not total system draw. The label shows `—` when no rate is available, `✓ Full` when fully charged, and `Stopped` when the battery reports no power while charging or not charging. The applet polls every 250ms.
+The number is battery charge/discharge power, not total system draw. If batteries move energy in opposite directions, charging and discharging are netted rather than added together. The label shows `—` when no rate is available, `✓ Full` when fully charged, and `Stopped` when the battery reports no power while charging or not charging. Active polling runs every 250ms while watts are displayed or the popup is open, every 5s for percentage-only panel mode, and every 5s when no battery is present or readings are stale.
 
 ## Debugging / Logs
 
